@@ -1,0 +1,30 @@
+name: Sync copier from Tell
+
+# Keeps this copier up to date with harborapps/Tell. Pushing here makes
+# Cloudflare rebuild and redeploy the copier automatically.
+on:
+  schedule:
+    - cron: '17 9 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Copy the latest copier code
+        run: |
+          git clone --depth 1 https://github.com/harborapps/Tell /tmp/tell
+          (cd /tmp/tell && node copier/test.js)
+          mkdir -p copier docs/lib
+          cp /tmp/tell/copier/*.js /tmp/tell/copier/README.md copier/
+          cp /tmp/tell/docs/lib/*.js docs/lib/
+      - name: Commit if anything changed
+        run: |
+          git add copier docs/lib
+          git diff --cached --quiet && { echo "Already up to date"; exit 0; }
+          git -c user.name="tell-sync" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -m "Sync copier from harborapps/Tell"
+          git push

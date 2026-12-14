@@ -11,6 +11,21 @@ import { kalshiFee } from '../docs/lib/pricing.js';
 import { kalshiPrice as kp } from '../docs/lib/sources.js';
 
 export const MAX_BOTS = 10;
+
+// Password that skips the paper trial. Only a salted PBKDF2 hash is stored.
+const UNLOCK = { salt: '00cacc478f64b06cd11240f2732efe78', iterations: 20000, hash: 'de8514f6d325c6c00b71f899c0b3addd160d71e5e596978c0a53a6ed6ea4a65c' };
+const hexToBytes = (h) => new Uint8Array(h.match(/../g).map((x) => parseInt(x, 16)));
+
+export async function checkUnlock(password) {
+  if (typeof password !== 'string' || !password) return false;
+  const subtle = globalThis.crypto.subtle;
+  const key = await subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = new Uint8Array(await subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: hexToBytes(UNLOCK.salt), iterations: UNLOCK.iterations }, key, 256));
+  const want = hexToBytes(UNLOCK.hash);
+  let diff = 0;
+  for (let i = 0; i < want.length; i++) diff |= bits[i] ^ want[i];
+  return diff === 0;
+}
 export const PAPER_DAYS = 30;
 export const MIN_PAPER_TRADES = 20;
 const DAY = 864e5;
@@ -109,9 +124,10 @@ export function stats(book) {
   return { settled: c.length, wins: c.filter((x) => x.won).length, pnl: r2(pnl), open: book.open.length, openCost: r2(book.open.reduce((a, x) => a + x.cost, 0)) };
 }
 
-export function eligibility(bot, now = Date.now()) {
+export function eligibility(bot, now = Date.now(), bypass = false) {
   const s = stats(bot.paper);
   const days = (now - bot.paperStartedAt) / DAY;
+  if (bypass) return { eligible: true, reasons: [], days: Math.floor(days), bypassed: true };
   const reasons = [];
   if (days < PAPER_DAYS) reasons.push(`${Math.ceil(PAPER_DAYS - days)} more days on paper`);
   if (s.settled < MIN_PAPER_TRADES) reasons.push(`${MIN_PAPER_TRADES - s.settled} more settled paper trades`);
@@ -220,7 +236,7 @@ export async function tick({ store, kalshi, fetchImpl = fetch, now = Date.now(),
         log(`Paper copy: ${size.contracts} × ${label}`, { wallet });
 
         // real copy, only when every gate is open
-        const elig = eligibility(bot, now);
+        const elig = eligibility(bot, now, !!config.paperBypass);
         if (cfgBot.mode !== 'live') continue;
         const why = [];
         if (!config.liveEnabled) why.push('real money is switched off');
@@ -274,7 +290,7 @@ export async function tick({ store, kalshi, fetchImpl = fetch, now = Date.now(),
 export function summary(config, state, now = Date.now(), hasKeys = false) {
   return {
     now, lastTick: state?.lastTick || null, hasKeys,
-    bankroll: config.bankroll, liveEnabled: config.liveEnabled, paused: config.paused, limits: config.limits,
+    bankroll: config.bankroll, liveEnabled: config.liveEnabled, paused: config.paused, limits: config.limits, paperBypass: !!config.paperBypass,
     balance: state?.balance ?? null, liveDay: state?.liveDay || null,
     bots: config.bots.map((b) => {
       const s = state?.bots?.[b.wallet.toLowerCase()];
@@ -283,7 +299,7 @@ export function summary(config, state, now = Date.now(), hasKeys = false) {
         capital: s?.capital ?? null,
         paper: s ? stats(s.paper) : null,
         live: s ? stats(s.live) : null,
-        eligibility: s ? eligibility(s, now) : { eligible: false, reasons: ['waiting for first check'], days: 0 },
+        eligibility: s ? eligibility(s, now, !!config.paperBypass) : (config.paperBypass ? { eligible: true, reasons: [], days: 0, bypassed: true } : { eligible: false, reasons: ['waiting for first check'], days: 0 }),
         skipped: s?.skipped?.slice(-5) || [],
         recent: s ? [...s.live.closed.map((x) => ({ ...x, real: true })), ...s.paper.closed].sort((a, z) => z.settledAt - a.settledAt).slice(0, 10) : [],
         openPaper: s?.paper.open.slice(-10) || [],
@@ -320,6 +336,7 @@ export function validateConfig(input, current) {
   }
   if (input.liveEnabled !== undefined) next.liveEnabled = !!input.liveEnabled;
   if (input.paused !== undefined) next.paused = !!input.paused;
+  if (input.paperBypass === false) next.paperBypass = false; // re-locking needs no password
   return next;
 }
 
@@ -335,7 +352,13 @@ export async function handle(req, { store, adminToken, hasKeys, runTick }) {
   }
   if (req.method === 'POST' && req.path === '/config') {
     try {
-      const next = validateConfig(req.body || {}, config);
+      const body = req.body || {};
+      if (body.unlockPassword !== undefined) {
+        if (!(await checkUnlock(body.unlockPassword))) return { status: 403, json: { error: 'Wrong password' } };
+        await store.put('config', { ...config, paperBypass: true });
+        return { status: 200, json: summary({ ...config, paperBypass: true }, await store.get('state'), Date.now(), hasKeys) };
+      }
+      const next = validateConfig(body, config);
       await store.put('config', next);
       return { status: 200, json: summary(next, await store.get('state'), Date.now(), hasKeys) };
     } catch (e) { return { status: 400, json: { error: e.message } }; }

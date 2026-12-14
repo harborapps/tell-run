@@ -125,4 +125,20 @@ await t('API: token required, max 10 bots', async () => {
   assert.equal((await handle({ method: 'POST', path: '/config', token: 'secret', body: { bots: many } }, ctx)).status, 400);
 });
 
+await t('password unlock skips the paper trial', async () => {
+  const st2 = mem();
+  await st2.put('config', { bankroll: 100, bots: [{ wallet: W, mode: 'live' }] });
+  const ctx = { store: st2, adminToken: 'secret', hasKeys: true, runTick: async () => {} };
+  const bad = await handle({ method: 'POST', path: '/config', token: 'secret', body: { unlockPassword: 'guess' } }, ctx);
+  assert.equal(bad.status, 403);
+  // The real password is never written in this public repo. Set TELL_UNLOCK_TEST to check it.
+  if (!process.env.TELL_UNLOCK_TEST) { console.log('(skipping correct-password check: TELL_UNLOCK_TEST not set)'); return; }
+  const good = await handle({ method: 'POST', path: '/config', token: 'secret', body: { unlockPassword: process.env.TELL_UNLOCK_TEST } }, ctx);
+  assert.equal(good.status, 200);
+  assert.equal(good.json.paperBypass, true);
+  assert.ok(good.json.bots[0].eligibility.eligible);
+  const relock = await handle({ method: 'POST', path: '/config', token: 'secret', body: { paperBypass: false } }, ctx);
+  assert.equal(relock.json.paperBypass, false);
+});
+
 console.log(process.exitCode ? 'COPIER TESTS FAILED' : `All ${passed} copier tests passed`);
