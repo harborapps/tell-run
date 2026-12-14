@@ -34,6 +34,7 @@ await t('fractional sizing: $5k bot bet on $100k bot -> $5 on $100', () => {
   const capped = sizeTrade({ botUsdc: 50000, botCapital: 100000, bankroll: 100, price: 0.5, maxPerTrade: 5 });
   assert.equal(capped.contracts, 10, 'capped at max per trade');
   assert.equal(sizeTrade({ botUsdc: 100, botCapital: 100000, bankroll: 100, price: 0.5, maxPerTrade: 5 }).contracts, 0, 'too small');
+  assert.equal(sizeTrade({ botUsdc: 5000, botCapital: 1139424, bankroll: 10, price: 0.5, maxPerTrade: 2, minPerTrade: 1 }).contracts, 2, 'min bet lifts a tiny copy to $1');
 });
 
 await t('RSA PKCS#1 key signs like Kalshi expects', async () => {
@@ -116,6 +117,16 @@ await t('settles after close', async () => {
   assert.equal(s.bots[W].live.open.length, 0);
   assert.ok(s.bots[W].live.closed[0].won);
   assert.ok(s.bots[W].live.closed[0].pnl > 0);
+});
+await t('429 from Polymarket is retried and not reported as an error', async () => {
+  const st3 = mem();
+  await st3.put('config', { bots: [{ wallet: W }] });
+  let calls = 0;
+  const limited = async (url) => { if (String(url).includes('/v2/activity')) { calls++; return { ok: false, status: 429, json: async () => ({}) }; } return fakeFetch(url); };
+  const s = await tick({ store: st3, kalshi: fakeKalshi(false), fetchImpl: limited, now: NOW });
+  assert.equal(calls, 2, 'one retry');
+  assert.equal(s.errors.length, 0);
+  assert.equal(s.bots[W].today.busy, 1);
 });
 await t('API: token required, max 10 bots', async () => {
   const ctx = { store, adminToken: 'secret', hasKeys: false, runTick: async () => {} };

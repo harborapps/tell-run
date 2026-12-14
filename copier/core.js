@@ -39,7 +39,7 @@ export function defaultConfig() {
     bots: [],
     liveEnabled: false,
     paused: false,
-    limits: { maxPerTrade: 5, maxOpenLive: 50, dailyLossLimit: 20, maxTradesPerDay: 30, maxSlippage: 0.04 },
+    limits: { minPerTrade: 1, maxPerTrade: 5, maxOpenLive: 50, dailyLossLimit: 20, maxTradesPerDay: 30, maxSlippage: 0.04 },
   };
 }
 
@@ -108,9 +108,10 @@ export function kalshiSide(parsed, outcome) {
 }
 
 /** Scale the bot's dollar amount down to your bankroll. */
-export function sizeTrade({ botUsdc, botCapital, bankroll, price, maxPerTrade }) {
+export function sizeTrade({ botUsdc, botCapital, bankroll, price, maxPerTrade, minPerTrade = 0 }) {
   const scale = bankroll / Math.max(botCapital || 0, 1000);
-  let dollars = Math.min(botUsdc * scale, maxPerTrade);
+  // Scaled copy, raised to your minimum bet, never above your maximum.
+  let dollars = Math.min(Math.max(botUsdc * scale, minPerTrade), maxPerTrade);
   let contracts = Math.floor(dollars / price);
   if (contracts < 1 && dollars >= price * 0.5 && price <= maxPerTrade) contracts = 1;
   return { scale, dollars, contracts };
@@ -141,10 +142,19 @@ export async function tick({ store, kalshi, fetchImpl = fetch, now = Date.now(),
   const config = { ...defaultConfig(), ...((await store.get('config')) || {}) };
   config.limits = { ...defaultConfig().limits, ...(config.limits || {}) };
   const state = (await store.get('state')) || { bots: {}, log: [], errors: [], liveDay: null, pmEnd: {} };
-  const before = JSON.stringify({ ...state, lastTick: 0 });
+  const strip = (st) => JSON.stringify({ ...st, lastTick: 0, bots: Object.fromEntries(Object.entries(st.bots || {}).map(([k, b]) => [k, { ...b, checkedAt: 0 }])) });
+  const before = strip(state);
   state.pmEnd ||= {};
   const log = (msg, extra = {}) => { state.log.push({ at: now, msg, ...extra }); extLog?.(msg); };
-  const getJson = async (url) => { const r = await fetchImpl(url, { headers: { accept: 'application/json' } }); if (!r.ok) throw new Error(`${r.status} ${new URL(url).pathname}`); return r.json(); };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const getJson = async (url) => {
+    for (let attempt = 0; ; attempt++) {
+      const r = await fetchImpl(url, { headers: { accept: 'application/json' } });
+      if (r.ok) return r.json();
+      if (r.status === 429 && attempt === 0) { await sleep(1500); continue; }
+      const e = new Error(`${r.status} ${new URL(url).pathname}`); e.status = r.status; throw e;
+    }
+  };
 
   const today = etDate(now);
   if (!state.liveDay || state.liveDay.date !== today) state.liveDay = { date: today, trades: 0, realized: 0 };
@@ -182,6 +192,8 @@ export async function tick({ store, kalshi, fetchImpl = fetch, now = Date.now(),
     const wallet = cfgBot.wallet.toLowerCase();
     const bot = (state.bots[wallet] ||= emptyBot(now));
     bot.skipped ||= [];
+    if (!bot.today || bot.today.date !== today) bot.today = { date: today, seen: 0, copied: 0, skipped: 0, busy: 0 };
+    bot.checkedAt = now;
     try {
       // bot size, refreshed every 6 hours
       if (!bot.capital || now - bot.capitalAt > 6 * 3600e3) {
@@ -202,7 +214,8 @@ export async function tick({ store, kalshi, fetchImpl = fetch, now = Date.now(),
 
       for (const t of fresh) {
         bot.seen.push(t.id);
-        const skip = (reason) => { bot.skipped.push({ at: now, title: t.title, reason }); bot.skipped = bot.skipped.slice(-20); };
+        bot.today.seen++;
+        const skip = (reason) => { bot.today.skipped++; bot.skipped.push({ at: now, title: t.title, reason }); bot.skipped = bot.skipped.slice(-20); };
         if (now - t.ts > 10 * 60e3) { skip('Too old to copy (over 10 minutes)'); continue; }
         const parsed = parseThreshold(t.title);
         if (parsed.unsupported) { skip(parsed.unsupported); continue; }
@@ -224,8 +237,8 @@ export async function tick({ store, kalshi, fetchImpl = fetch, now = Date.now(),
         if (!(ask > 0 && ask < 0.98)) { skip('No Kalshi price to buy at'); continue; }
         if (ask > t.price + config.limits.maxSlippage) { skip(`Kalshi ${Math.round(ask * 100)}¢ vs bot ${Math.round(t.price * 100)}¢: too expensive`); continue; }
 
-        const size = sizeTrade({ botUsdc: t.usdc, botCapital: capital, bankroll: config.bankroll, price: ask, maxPerTrade: config.limits.maxPerTrade });
-        if (size.contracts < 1) { skip(`Too small for your bankroll ($${size.dollars.toFixed(2)})`); continue; }
+        const size = sizeTrade({ botUsdc: t.usdc, botCapital: capital, bankroll: config.bankroll, price: ask, maxPerTrade: config.limits.maxPerTrade, minPerTrade: config.limits.minPerTrade });
+        if (size.contracts < 1) { skip(`Too small for your bankroll ($${size.dollars.toFixed(2)}): raise Min per trade`); continue; }
 
         const label = `${parsed.asset} ${parsed.dir === 'above' ? '≥' : '<'} $${match.strike.toLocaleString('en-US')} · ${side.toUpperCase()} ${Math.round(ask * 100)}¢`;
         const base = { ticker: match.m.ticker, side, price: ask, closeTs: match.close, label, botUsdc: r2(t.usdc), botPrice: t.price, copiedAt: now, lagSec: Math.round((now - t.ts) / 1000) };
@@ -234,6 +247,7 @@ export async function tick({ store, kalshi, fetchImpl = fetch, now = Date.now(),
         const pFee = kalshiFee(ask, size.contracts);
         bot.paper.open.push({ ...base, contracts: size.contracts, fee: pFee, cost: r2(size.contracts * ask + pFee) });
         log(`Paper copy: ${size.contracts} × ${label}`, { wallet });
+        bot.today.copied++;
 
         // real copy, only when every gate is open
         const elig = eligibility(bot, now, !!config.paperBypass);
@@ -266,7 +280,9 @@ export async function tick({ store, kalshi, fetchImpl = fetch, now = Date.now(),
       }
       bot.seen = bot.seen.slice(-300);
     } catch (e) {
-      state.errors.push({ at: now, msg: `${cfgBot.name || wallet.slice(0, 8)}: ${e.message}` });
+      bot.today.busy = (bot.today.busy || 0) + 1;
+      // Polymarket rate limits are normal: the next minute catches up (trades up to 10 min old are still copied).
+      if (e.status !== 429) state.errors.push({ at: now, msg: `${cfgBot.name || wallet.slice(0, 8)}: ${e.message}` });
     }
   }
 
@@ -277,7 +293,7 @@ export async function tick({ store, kalshi, fetchImpl = fetch, now = Date.now(),
   state.errors = state.errors.slice(-30);
   const ends = Object.entries(state.pmEnd);
   if (ends.length > 400) state.pmEnd = Object.fromEntries(ends.slice(-200));
-  const changed = JSON.stringify({ ...state, lastTick: 0 }) !== before;
+  const changed = strip(state) !== before;
   if (changed || !state.lastTick || now - state.lastTick >= 15 * 60e3) {
     state.lastTick = now;
     await store.put('state', state);
@@ -301,6 +317,8 @@ export function summary(config, state, now = Date.now(), hasKeys = false) {
         live: s ? stats(s.live) : null,
         eligibility: s ? eligibility(s, now, !!config.paperBypass) : (config.paperBypass ? { eligible: true, reasons: [], days: 0, bypassed: true } : { eligible: false, reasons: ['waiting for first check'], days: 0 }),
         skipped: s?.skipped?.slice(-5) || [],
+        today: s?.today?.date === etDate(now) ? s.today : { seen: 0, copied: 0, skipped: 0, busy: 0 },
+        checkedAt: s?.checkedAt || null,
         recent: s ? [...s.live.closed.map((x) => ({ ...x, real: true })), ...s.paper.closed].sort((a, z) => z.settledAt - a.settledAt).slice(0, 10) : [],
         openPaper: s?.paper.open.slice(-10) || [],
         openLive: s?.live.open || [],
