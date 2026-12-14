@@ -1,0 +1,11 @@
+# Tell Copier on Cloudflare Workers (free plan). See copier/README.md.
+name = "tell-run"
+main = "copier/worker.js"
+compatibility_date = "2026-12-01"
+
+[triggers]
+crons = ["* * * * *"]
+
+# Wrangler creates this storage for you on first deploy.
+[[kv_namespaces]]
+binding = "STATE"
