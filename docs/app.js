@@ -180,7 +180,7 @@ function renderReport(r, { title, sub, king, wallet }) {
     <div class="stats">
       ${stat(profitLabel, money(s.total), signCls(s.total))}
       ${stat('Green days', `${pct(s.greenPct)} of ${s.days}`)}
-      ${stat('Longest win streak', `${s.longestStreak} days`)}
+      ${stat('Longest win streak', `${s.longestStreak} day${s.longestStreak === 1 ? '' : 's'}`)}
       ${stat('Odds by coin flip', s.streakOdds < 0.001 ? '<0.1%' : pct(s.streakOdds, 1))}
       ${stat('Worst day', money(s.worstDay), 'bad-t')}
       ${stat('Best day', money(s.bestDay), 'good-t')}
